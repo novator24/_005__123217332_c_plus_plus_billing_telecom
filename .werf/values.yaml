@@ -1,0 +1,276 @@
+# Werf configuration for OSS/BSS System
+project: oss-bss-system
+configVersion: 1
+
+# Docker registry configuration
+images:
+  rating-engine:
+    dockerfile: Dockerfile.rating-engine
+    context: .
+    args:
+      BUILD_TYPE: Release
+  billing-service:
+    dockerfile: Dockerfile.billing-service
+    context: .
+    args:
+      BUILD_TYPE: Release
+  customer-service:
+    dockerfile: Dockerfile.customer-service
+    context: .
+    args:
+      BUILD_TYPE: Release
+  radius-server:
+    dockerfile: Dockerfile.radius-server
+    context: .
+    args:
+      BUILD_TYPE: Release
+  diameter-server:
+    dockerfile: Dockerfile.diameter-server
+    context: .
+    args:
+      BUILD_TYPE: Release
+
+# Global configuration
+global:
+  storageClass: "fast-ssd"
+  imageRegistry: "registry.example.com/oss-bss"
+  environment: "production"
+  
+# Service configuration
+services:
+  ratingEngine:
+    enabled: true
+    replicas: 3
+    resources:
+      requests:
+        memory: "512Mi"
+        cpu: "500m"
+      limits:
+        memory: "1Gi"
+        cpu: "1000m"
+    autoscaling:
+      enabled: true
+      minReplicas: 3
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 80
+    
+  billingService:
+    enabled: true
+    replicas: 2
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "250m"
+      limits:
+        memory: "512Mi"
+        cpu: "500m"
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+    
+  customerService:
+    enabled: true
+    replicas: 2
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "250m"
+      limits:
+        memory: "512Mi"
+        cpu: "500m"
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 4
+      targetCPUUtilizationPercentage: 70
+
+  radiusServer:
+    enabled: true
+    replicas: 2
+    resources:
+      requests:
+        memory: "128Mi"
+        cpu: "100m"
+      limits:
+        memory: "256Mi"
+        cpu: "250m"
+    
+  diameterServer:
+    enabled: true
+    replicas: 2
+    resources:
+      requests:
+        memory: "128Mi"
+        cpu: "100m"
+      limits:
+        memory: "256Mi"
+        cpu: "250m"
+
+# Database configuration
+postgresql:
+  enabled: true
+  auth:
+    postgresPassword: "secretpassword"
+    database: "oss_bss"
+  primary:
+    persistence:
+      enabled: true
+      size: "100Gi"
+      storageClass: "fast-ssd"
+    resources:
+      requests:
+        memory: "1Gi"
+        cpu: "500m"
+      limits:
+        memory: "2Gi"
+        cpu: "1000m"
+  readReplicas:
+    replicaCount: 2
+    persistence:
+      enabled: true
+      size: "100Gi"
+    resources:
+      requests:
+        memory: "512Mi"
+        cpu: "250m"
+      limits:
+        memory: "1Gi"
+        cpu: "500m"
+
+# Redis configuration
+redis:
+  enabled: true
+  architecture: replication
+  auth:
+    enabled: true
+    password: "redispassword"
+  master:
+    persistence:
+      enabled: true
+      size: "10Gi"
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "100m"
+      limits:
+        memory: "512Mi"
+        cpu: "250m"
+  replica:
+    replicaCount: 2
+    persistence:
+      enabled: true
+      size: "10Gi"
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "100m"
+      limits:
+        memory: "512Mi"
+        cpu: "250m"
+
+# Kafka configuration
+kafka:
+  enabled: true
+  replicaCount: 3
+  persistence:
+    enabled: true
+    size: "50Gi"
+    storageClass: "fast-ssd"
+  resources:
+    requests:
+      memory: "1Gi"
+      cpu: "500m"
+    limits:
+      memory: "2Gi"
+      cpu: "1000m"
+  zookeeper:
+    replicaCount: 3
+    persistence:
+      enabled: true
+      size: "10Gi"
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "100m"
+      limits:
+        memory: "512Mi"
+        cpu: "250m"
+
+# Monitoring configuration
+monitoring:
+  prometheus:
+    enabled: true
+    persistence:
+      enabled: true
+      size: "50Gi"
+    resources:
+      requests:
+        memory: "1Gi"
+        cpu: "500m"
+      limits:
+        memory: "2Gi"
+        cpu: "1000m"
+  
+  grafana:
+    enabled: true
+    persistence:
+      enabled: true
+      size: "10Gi"
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "100m"
+      limits:
+        memory: "512Mi"
+        cpu: "250m"
+
+# Ingress configuration
+ingress:
+  enabled: true
+  className: "nginx"
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+  hosts:
+    - host: api.oss-bss.example.com
+      paths:
+        - path: /rating
+          pathType: Prefix
+          service: rating-engine
+        - path: /billing
+          pathType: Prefix
+          service: billing-service
+        - path: /customer
+          pathType: Prefix
+          service: customer-service
+  tls:
+    - secretName: oss-bss-tls
+      hosts:
+        - api.oss-bss.example.com
+
+# Network policies
+networkPolicies:
+  enabled: true
+  
+# Security context
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  fsGroup: 1001
+
+# Pod security standards
+podSecurityContext:
+  seccompProfile:
+    type: RuntimeDefault
+  
+# Service mesh (Istio) configuration
+serviceMesh:
+  enabled: false
+  istio:
+    enabled: false
+    injection: enabled

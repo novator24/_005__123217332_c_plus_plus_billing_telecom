@@ -1,0 +1,80 @@
+# Multi-stage build for Rating Engine Service
+FROM ubuntu:22.04 AS builder
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    cmake \
+    git \
+    pkg-config \
+    libboost-all-dev \
+    libpq-dev \
+    librdkafka-dev \
+    uuid-dev \
+    nlohmann-json3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Set working directory
+WORKDIR /app
+
+# Copy source code
+COPY src/ ./src/
+COPY CMakeLists.txt ./
+COPY sql/ ./sql/
+
+# Create build directory and compile
+RUN mkdir build && cd build && \
+    cmake -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_CXX_FLAGS="-O3 -march=native -DNDEBUG" \
+          .. && \
+    make -j$(nproc) rating_engine
+
+# Production stage
+FROM ubuntu:22.04 AS production
+
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y \
+    libboost-system1.74.0 \
+    libboost-thread1.74.0 \
+    libboost-chrono1.74.0 \
+    libpq5 \
+    librdkafka1 \
+    uuid-runtime \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create app user
+RUN groupadd -r appuser && useradd -r -g appuser appuser
+
+# Set working directory
+WORKDIR /app
+
+# Copy binary from builder stage
+COPY --from=builder /app/build/rating_engine ./
+COPY --from=builder /app/sql/ ./sql/
+
+# Copy configuration files
+COPY config/rating_engine.yaml ./config/
+COPY scripts/entrypoint.sh ./
+
+# Set permissions
+RUN chmod +x entrypoint.sh && \
+    chown -R appuser:appuser /app
+
+# Create logs directory
+RUN mkdir -p /app/logs && chown appuser:appuser /app/logs
+
+# Switch to app user
+USER appuser
+
+# Expose ports
+EXPOSE 8080 8081
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
+
+# Set entrypoint
+ENTRYPOINT ["./entrypoint.sh"]
+CMD ["./rating_engine"]

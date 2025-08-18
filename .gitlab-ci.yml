@@ -1,0 +1,382 @@
+# GitLab CI/CD Pipeline for OSS/BSS System
+image: ubuntu:22.04
+
+variables:
+  DOCKER_TLS_CERTDIR: "/certs"
+  DOCKER_DRIVER: overlay2
+  POSTGRES_DB: oss_bss_test
+  POSTGRES_USER: postgres
+  POSTGRES_PASSWORD: postgres
+  POSTGRES_HOST_AUTH_METHOD: trust
+  
+  # Registry configuration
+  REGISTRY: $CI_REGISTRY
+  IMAGE_TAG: $CI_COMMIT_SHA
+  
+  # Kubernetes configuration
+  KUBE_NAMESPACE: oss-bss-$CI_ENVIRONMENT_NAME
+  HELM_RELEASE_NAME: oss-bss-$CI_ENVIRONMENT_NAME
+
+stages:
+  - prepare
+  - test
+  - build
+  - security-scan
+  - deploy-staging
+  - integration-test
+  - deploy-production
+  - post-deploy
+
+# Global before_script
+before_script:
+  - apt-get update -qq && apt-get install -y -qq git curl wget
+
+# Prepare stage
+cache-dependencies:
+  stage: prepare
+  image: ubuntu:22.04
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq build-essential cmake pkg-config
+    - apt-get install -y -qq libboost-all-dev libpq-dev librdkafka-dev uuid-dev nlohmann-json3-dev
+  script:
+    - mkdir -p build
+    - cd build
+    - cmake -DCMAKE_BUILD_TYPE=Debug ..
+    - make -j$(nproc) --dry-run
+  cache:
+    key: dependencies-$CI_COMMIT_REF_SLUG
+    paths:
+      - build/
+  artifacts:
+    paths:
+      - build/
+    expire_in: 1 hour
+
+# Test stage
+unit-tests:
+  stage: test
+  image: ubuntu:22.04
+  services:
+    - postgres:15-alpine
+    - redis:7-alpine
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq build-essential cmake pkg-config
+    - apt-get install -y -qq libboost-all-dev libpq-dev librdkafka-dev uuid-dev nlohmann-json3-dev
+    - apt-get install -y -qq libgtest-dev libgmock-dev
+  dependencies:
+    - cache-dependencies
+  script:
+    - cd build
+    - cmake -DCMAKE_BUILD_TYPE=Debug -DENABLE_TESTING=ON ..
+    - make -j$(nproc)
+    - ctest --output-on-failure --verbose
+  coverage: '/Total coverage: \d+\.\d+%/'
+  artifacts:
+    reports:
+      junit: build/test-results.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: build/coverage.xml
+    paths:
+      - build/test-results/
+      - build/coverage/
+    expire_in: 1 week
+
+static-analysis:
+  stage: test
+  image: ubuntu:22.04
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq clang-tidy cppcheck
+  script:
+    - find src/ -name "*.cpp" -o -name "*.hpp" | xargs cppcheck --enable=all --xml --xml-version=2 2> cppcheck-report.xml
+    - find src/ -name "*.cpp" | xargs clang-tidy -checks='-*,readability-*,performance-*,modernize-*' > clang-tidy-report.txt
+  artifacts:
+    reports:
+      codequality: cppcheck-report.xml
+    paths:
+      - cppcheck-report.xml
+      - clang-tidy-report.txt
+    expire_in: 1 week
+
+lint-check:
+  stage: test
+  image: ubuntu:22.04
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq clang-format
+  script:
+    - find src/ -name "*.cpp" -o -name "*.hpp" | xargs clang-format -i
+    - git diff --exit-code || (echo "Code formatting issues found. Please run clang-format." && exit 1)
+
+# Build stage
+build-rating-engine:
+  stage: build
+  image: docker:20.10.16
+  services:
+    - docker:20.10.16-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build -t $REGISTRY/rating-engine:$IMAGE_TAG -f Dockerfile.rating-engine .
+    - docker push $REGISTRY/rating-engine:$IMAGE_TAG
+    - docker tag $REGISTRY/rating-engine:$IMAGE_TAG $REGISTRY/rating-engine:latest
+    - docker push $REGISTRY/rating-engine:latest
+  only:
+    - main
+    - develop
+    - merge_requests
+
+build-billing-service:
+  stage: build
+  image: docker:20.10.16
+  services:
+    - docker:20.10.16-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build -t $REGISTRY/billing-service:$IMAGE_TAG -f Dockerfile.billing-service .
+    - docker push $REGISTRY/billing-service:$IMAGE_TAG
+    - docker tag $REGISTRY/billing-service:$IMAGE_TAG $REGISTRY/billing-service:latest
+    - docker push $REGISTRY/billing-service:latest
+  only:
+    - main
+    - develop
+    - merge_requests
+
+build-customer-service:
+  stage: build
+  image: docker:20.10.16
+  services:
+    - docker:20.10.16-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build -t $REGISTRY/customer-service:$IMAGE_TAG -f Dockerfile.customer-service .
+    - docker push $REGISTRY/customer-service:$IMAGE_TAG
+    - docker tag $REGISTRY/customer-service:$IMAGE_TAG $REGISTRY/customer-service:latest
+    - docker push $REGISTRY/customer-service:latest
+  only:
+    - main
+    - develop
+    - merge_requests
+
+build-radius-server:
+  stage: build
+  image: docker:20.10.16
+  services:
+    - docker:20.10.16-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build -t $REGISTRY/radius-server:$IMAGE_TAG -f Dockerfile.radius-server .
+    - docker push $REGISTRY/radius-server:$IMAGE_TAG
+    - docker tag $REGISTRY/radius-server:$IMAGE_TAG $REGISTRY/radius-server:latest
+    - docker push $REGISTRY/radius-server:latest
+  only:
+    - main
+    - develop
+    - merge_requests
+
+build-diameter-server:
+  stage: build
+  image: docker:20.10.16
+  services:
+    - docker:20.10.16-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build -t $REGISTRY/diameter-server:$IMAGE_TAG -f Dockerfile.diameter-server .
+    - docker push $REGISTRY/diameter-server:$IMAGE_TAG
+    - docker tag $REGISTRY/diameter-server:$IMAGE_TAG $REGISTRY/diameter-server:latest
+    - docker push $REGISTRY/diameter-server:latest
+  only:
+    - main
+    - develop
+    - merge_requests
+
+# Security scanning
+security-scan:
+  stage: security-scan
+  image: aquasec/trivy:latest
+  script:
+    - trivy image --format json --output security-report.json $REGISTRY/rating-engine:$IMAGE_TAG
+    - trivy image --format json --output security-report-billing.json $REGISTRY/billing-service:$IMAGE_TAG
+    - trivy image --format json --output security-report-customer.json $REGISTRY/customer-service:$IMAGE_TAG
+  artifacts:
+    reports:
+      container_scanning: security-report.json
+    paths:
+      - security-report*.json
+    expire_in: 1 week
+  dependencies:
+    - build-rating-engine
+    - build-billing-service
+    - build-customer-service
+  only:
+    - main
+    - develop
+
+# Deployment stages
+.deploy_template: &deploy_template
+  image: alpine/helm:3.12.0
+  before_script:
+    - apk add --no-cache curl kubectl
+    - kubectl version --client
+    - helm version
+    - kubectl config use-context $KUBE_CONTEXT
+  script:
+    - helm dependency update deployments/kubernetes/helm/
+    - |
+      helm upgrade --install $HELM_RELEASE_NAME deployments/kubernetes/helm/ \
+        --namespace $KUBE_NAMESPACE \
+        --create-namespace \
+        --set global.imageRegistry=$REGISTRY \
+        --set global.environment=$CI_ENVIRONMENT_NAME \
+        --set services.ratingEngine.image.tag=$IMAGE_TAG \
+        --set services.billingService.image.tag=$IMAGE_TAG \
+        --set services.customerService.image.tag=$IMAGE_TAG \
+        --set services.radiusServer.image.tag=$IMAGE_TAG \
+        --set services.diameterServer.image.tag=$IMAGE_TAG \
+        --wait --timeout=600s
+    - kubectl get pods -n $KUBE_NAMESPACE
+
+deploy-staging:
+  <<: *deploy_template
+  stage: deploy-staging
+  environment:
+    name: staging
+    url: https://staging.api.oss-bss.example.com
+    kubernetes:
+      namespace: oss-bss-staging
+  variables:
+    KUBE_CONTEXT: staging
+  dependencies:
+    - build-rating-engine
+    - build-billing-service
+    - build-customer-service
+    - build-radius-server
+    - build-diameter-server
+  only:
+    - develop
+
+deploy-production:
+  <<: *deploy_template
+  stage: deploy-production
+  environment:
+    name: production
+    url: https://api.oss-bss.example.com
+    kubernetes:
+      namespace: oss-bss-production
+  variables:
+    KUBE_CONTEXT: production
+  dependencies:
+    - build-rating-engine
+    - build-billing-service
+    - build-customer-service
+    - build-radius-server
+    - build-diameter-server
+  when: manual
+  only:
+    - main
+
+# Integration tests
+integration-tests:
+  stage: integration-test
+  image: curlimages/curl:latest
+  script:
+    - sleep 60 # Wait for services to be ready
+    - curl -f https://staging.api.oss-bss.example.com/rating/health
+    - curl -f https://staging.api.oss-bss.example.com/billing/health
+    - curl -f https://staging.api.oss-bss.example.com/customer/health
+  environment:
+    name: staging
+  dependencies:
+    - deploy-staging
+  only:
+    - develop
+
+performance-tests:
+  stage: integration-test
+  image: loadimpact/k6:latest
+  script:
+    - k6 run --out json=performance-results.json tests/performance/load-test.js
+  artifacts:
+    reports:
+      performance: performance-results.json
+    paths:
+      - performance-results.json
+    expire_in: 1 week
+  environment:
+    name: staging
+  dependencies:
+    - deploy-staging
+  only:
+    - develop
+
+# Post-deployment
+notify-slack:
+  stage: post-deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - |
+      curl -X POST -H 'Content-type: application/json' \
+        --data "{\"text\":\"🚀 OSS/BSS System deployed to $CI_ENVIRONMENT_NAME\n\nCommit: $CI_COMMIT_SHA\nBranch: $CI_COMMIT_REF_NAME\nURL: $CI_ENVIRONMENT_URL\"}" \
+        $SLACK_WEBHOOK_URL
+  dependencies:
+    - deploy-staging
+    - deploy-production
+  only:
+    - main
+    - develop
+  when: on_success
+
+update-monitoring:
+  stage: post-deploy
+  image: alpine/helm:3.12.0
+  before_script:
+    - apk add --no-cache kubectl
+  script:
+    - kubectl annotate deployment rating-engine deployment.kubernetes.io/revision- -n $KUBE_NAMESPACE
+    - kubectl patch deployment rating-engine -n $KUBE_NAMESPACE -p '{"spec":{"template":{"metadata":{"annotations":{"deployment.kubernetes.io/revision":"'"$CI_PIPELINE_ID"'"}}}}}'
+  dependencies:
+    - deploy-staging
+    - deploy-production
+  only:
+    - main
+    - develop
+  when: on_success
+
+# Rollback job (manual)
+rollback:
+  stage: post-deploy
+  image: alpine/helm:3.12.0
+  before_script:
+    - apk add --no-cache kubectl
+  script:
+    - helm rollback $HELM_RELEASE_NAME -n $KUBE_NAMESPACE
+  when: manual
+  only:
+    - main
+    - develop
+
+# Cleanup old images
+cleanup-registry:
+  stage: post-deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - |
+      # Keep only last 10 images per service
+      for service in rating-engine billing-service customer-service radius-server diameter-server; do
+        echo "Cleaning up $service images..."
+        # Implementation would depend on your registry API
+      done
+  when: manual
+  only:
+    - main

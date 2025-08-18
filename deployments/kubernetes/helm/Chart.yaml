@@ -1,0 +1,54 @@
+apiVersion: v2
+name: oss-bss-system
+description: A high-performance OSS/BSS system with online rating for telecommunications services
+version: 1.0.0
+appVersion: "1.0.0"
+type: application
+
+keywords:
+  - oss
+  - bss
+  - telecommunications
+  - rating
+  - billing
+  - radius
+  - diameter
+  - high-performance
+
+home: https://github.com/company/oss-bss-system
+sources:
+  - https://github.com/company/oss-bss-system
+
+maintainers:
+  - name: OSS/BSS Team
+    email: ossbss-team@company.com
+
+dependencies:
+  - name: postgresql
+    version: "12.1.2"
+    repository: "https://charts.bitnami.com/bitnami"
+    condition: postgresql.enabled
+  
+  - name: redis
+    version: "17.4.3"
+    repository: "https://charts.bitnami.com/bitnami"
+    condition: redis.enabled
+  
+  - name: kafka
+    version: "20.0.1"
+    repository: "https://charts.bitnami.com/bitnami"
+    condition: kafka.enabled
+  
+  - name: prometheus
+    version: "15.18.0"
+    repository: "https://prometheus-community.github.io/helm-charts"
+    condition: monitoring.prometheus.enabled
+  
+  - name: grafana
+    version: "6.48.1"
+    repository: "https://grafana.github.io/helm-charts"
+    condition: monitoring.grafana.enabled
+
+annotations:
+  category: Telecommunications
+  licenses: Apache-2.0

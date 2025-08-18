@@ -1,0 +1,441 @@
+# Default values for oss-bss-system
+# This is a YAML-formatted file.
+
+# Global settings
+global:
+  imageRegistry: ""
+  storageClass: ""
+  environment: "production"
+  
+replicaCount: 1
+
+image:
+  registry: docker.io
+  repository: ossbs/oss-bss-system
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Service Account
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# Pod annotations and labels
+podAnnotations: {}
+podLabels: {}
+
+# Security Context
+podSecurityContext:
+  fsGroup: 2000
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 3000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 1000
+
+# Services configuration
+services:
+  ratingEngine:
+    enabled: true
+    type: ClusterIP
+    port: 8080
+    targetPort: 8080
+    replicas: 3
+    image:
+      repository: ossbs/rating-engine
+      tag: "1.0.0"
+    resources:
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+      requests:
+        cpu: 500m
+        memory: 512Mi
+    env:
+      - name: DATABASE_HOST
+        value: "postgresql"
+      - name: KAFKA_BROKERS
+        value: "kafka:9092"
+      - name: REDIS_HOST
+        value: "redis-master"
+    probes:
+      livenessProbe:
+        httpGet:
+          path: /health
+          port: 8080
+        initialDelaySeconds: 30
+        periodSeconds: 10
+      readinessProbe:
+        httpGet:
+          path: /ready
+          port: 8080
+        initialDelaySeconds: 5
+        periodSeconds: 5
+    autoscaling:
+      enabled: true
+      minReplicas: 3
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 80
+
+  billingService:
+    enabled: true
+    type: ClusterIP
+    port: 8080
+    targetPort: 8080
+    replicas: 2
+    image:
+      repository: ossbs/billing-service
+      tag: "1.0.0"
+    resources:
+      limits:
+        cpu: 500m
+        memory: 512Mi
+      requests:
+        cpu: 250m
+        memory: 256Mi
+    env:
+      - name: DATABASE_HOST
+        value: "postgresql"
+      - name: KAFKA_BROKERS
+        value: "kafka:9092"
+    probes:
+      livenessProbe:
+        httpGet:
+          path: /health
+          port: 8080
+        initialDelaySeconds: 30
+        periodSeconds: 10
+      readinessProbe:
+        httpGet:
+          path: /ready
+          port: 8080
+        initialDelaySeconds: 5
+        periodSeconds: 5
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+
+  customerService:
+    enabled: true
+    type: ClusterIP
+    port: 8080
+    targetPort: 8080
+    replicas: 2
+    image:
+      repository: ossbs/customer-service
+      tag: "1.0.0"
+    resources:
+      limits:
+        cpu: 500m
+        memory: 512Mi
+      requests:
+        cpu: 250m
+        memory: 256Mi
+    env:
+      - name: DATABASE_HOST
+        value: "postgresql"
+      - name: KAFKA_BROKERS
+        value: "kafka:9092"
+    probes:
+      livenessProbe:
+        httpGet:
+          path: /health
+          port: 8080
+        initialDelaySeconds: 30
+        periodSeconds: 10
+      readinessProbe:
+        httpGet:
+          path: /ready
+          port: 8080
+        initialDelaySeconds: 5
+        periodSeconds: 5
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 4
+      targetCPUUtilizationPercentage: 70
+
+  radiusServer:
+    enabled: true
+    type: LoadBalancer
+    ports:
+      - name: auth
+        port: 1812
+        targetPort: 1812
+        protocol: UDP
+      - name: acct
+        port: 1813
+        targetPort: 1813
+        protocol: UDP
+      - name: coa
+        port: 3799
+        targetPort: 3799
+        protocol: UDP
+      - name: http
+        port: 8080
+        targetPort: 8080
+        protocol: TCP
+    replicas: 2
+    image:
+      repository: ossbs/radius-server
+      tag: "1.0.0"
+    resources:
+      limits:
+        cpu: 250m
+        memory: 256Mi
+      requests:
+        cpu: 100m
+        memory: 128Mi
+    env:
+      - name: DATABASE_HOST
+        value: "postgresql"
+      - name: KAFKA_BROKERS
+        value: "kafka:9092"
+
+  diameterServer:
+    enabled: true
+    type: LoadBalancer
+    ports:
+      - name: diameter
+        port: 3868
+        targetPort: 3868
+        protocol: TCP
+      - name: http
+        port: 8080
+        targetPort: 8080
+        protocol: TCP
+    replicas: 2
+    image:
+      repository: ossbs/diameter-server
+      tag: "1.0.0"
+    resources:
+      limits:
+        cpu: 250m
+        memory: 256Mi
+      requests:
+        cpu: 100m
+        memory: 128Mi
+    env:
+      - name: DATABASE_HOST
+        value: "postgresql"
+      - name: KAFKA_BROKERS
+        value: "kafka:9092"
+
+# Ingress
+ingress:
+  enabled: true
+  className: "nginx"
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+  hosts:
+    - host: api.oss-bss.local
+      paths:
+        - path: /rating
+          pathType: Prefix
+          service: rating-engine
+        - path: /billing
+          pathType: Prefix
+          service: billing-service
+        - path: /customer
+          pathType: Prefix
+          service: customer-service
+  tls:
+    - secretName: oss-bss-tls
+      hosts:
+        - api.oss-bss.local
+
+# Persistence
+persistence:
+  enabled: true
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  size: 10Gi
+
+# PostgreSQL configuration
+postgresql:
+  enabled: true
+  auth:
+    postgresPassword: "ossbss123"
+    username: "ossbss"
+    password: "ossbss123"
+    database: "oss_bss"
+  primary:
+    persistence:
+      enabled: true
+      size: 100Gi
+    resources:
+      limits:
+        memory: 2Gi
+        cpu: 1000m
+      requests:
+        memory: 1Gi
+        cpu: 500m
+    configuration: |
+      max_connections = 200
+      shared_buffers = 256MB
+      effective_cache_size = 1GB
+      work_mem = 4MB
+      maintenance_work_mem = 64MB
+      checkpoint_completion_target = 0.9
+      wal_buffers = 16MB
+      default_statistics_target = 100
+
+# Redis configuration
+redis:
+  enabled: true
+  architecture: replication
+  auth:
+    enabled: true
+    password: "redis123"
+  master:
+    persistence:
+      enabled: true
+      size: 10Gi
+    resources:
+      limits:
+        memory: 512Mi
+        cpu: 250m
+      requests:
+        memory: 256Mi
+        cpu: 100m
+  replica:
+    replicaCount: 2
+    persistence:
+      enabled: true
+      size: 10Gi
+    resources:
+      limits:
+        memory: 512Mi
+        cpu: 250m
+      requests:
+        memory: 256Mi
+        cpu: 100m
+
+# Kafka configuration
+kafka:
+  enabled: true
+  replicaCount: 3
+  persistence:
+    enabled: true
+    size: 50Gi
+  resources:
+    limits:
+      memory: 2Gi
+      cpu: 1000m
+    requests:
+      memory: 1Gi
+      cpu: 500m
+  zookeeper:
+    enabled: true
+    replicaCount: 3
+    persistence:
+      enabled: true
+      size: 10Gi
+    resources:
+      limits:
+        memory: 512Mi
+        cpu: 250m
+      requests:
+        memory: 256Mi
+        cpu: 100m
+
+# Monitoring
+monitoring:
+  prometheus:
+    enabled: true
+    server:
+      persistence:
+        enabled: true
+        size: 50Gi
+      resources:
+        limits:
+          memory: 2Gi
+          cpu: 1000m
+        requests:
+          memory: 1Gi
+          cpu: 500m
+  
+  grafana:
+    enabled: true
+    persistence:
+      enabled: true
+      size: 10Gi
+    resources:
+      limits:
+        memory: 512Mi
+        cpu: 250m
+      requests:
+        memory: 256Mi
+        cpu: 100m
+    adminPassword: "admin123"
+
+# Node affinity and tolerations
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Pod Disruption Budget
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Network Policies
+networkPolicies:
+  enabled: true
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+
+# Service Monitor for Prometheus
+serviceMonitor:
+  enabled: true
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+
+# Alerts
+alerts:
+  enabled: true
+  labels: {}
+  annotations: {}
+
+# Resource quotas
+resourceQuota:
+  enabled: false
+  hard:
+    requests.cpu: "4"
+    requests.memory: 8Gi
+    limits.cpu: "8"
+    limits.memory: 16Gi

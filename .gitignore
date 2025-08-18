@@ -1,0 +1,51 @@
+# Build directories
+build/
+debug/
+release/
+.vscode/
+.idea/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.cmake
+
+# Object files
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+
+# Executables
+rating_engine
+billing_service
+customer_service
+radius_server
+diameter_server
+
+# Logs
+*.log
+logs/
+
+# Docker
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+*.swp
+*.swo
+*~
+
+# Dependencies
+vcpkg_installed/
+conan/
+
+# Test results
+test_results/
+coverage/
