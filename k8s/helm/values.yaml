@@ -1,0 +1,472 @@
+# Default values for ossbs-system
+# This is a YAML-formatted file.
+
+global:
+  imageRegistry: ""
+  imagePullSecrets: []
+  storageClass: ""
+  
+# Конфигурация образов
+image:
+  registry: registry.company.com
+  repository: ossbs
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+# Количество реплик по умолчанию
+replicaCount: 2
+
+# Настройки автоскалирования
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+# Ресурсы по умолчанию
+resources:
+  limits:
+    cpu: 1000m
+    memory: 1Gi
+  requests:
+    cpu: 500m
+    memory: 512Mi
+
+# Настройки сети
+service:
+  type: ClusterIP
+  annotations: {}
+
+# Ingress настройки
+ingress:
+  enabled: true
+  className: "nginx"
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+  hosts:
+    - host: ossbs.company.com
+      paths:
+        - path: /
+          pathType: Prefix
+          service: api-gateway
+  tls:
+    - secretName: ossbs-tls
+      hosts:
+        - ossbs.company.com
+
+# ConfigMaps и Secrets
+config:
+  logLevel: INFO
+  metricsEnabled: true
+  tracingEnabled: true
+  
+# API Gateway
+apiGateway:
+  enabled: true
+  replicaCount: 3
+  image:
+    repository: ossbs/api-gateway
+  service:
+    port: 8080
+    targetPort: 8080
+  metrics:
+    port: 9090
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 500m
+      memory: 512Mi
+  autoscaling:
+    minReplicas: 3
+    maxReplicas: 15
+
+# Rating Engine
+ratingEngine:
+  enabled: true
+  replicaCount: 4
+  image:
+    repository: ossbs/rating-engine
+  service:
+    port: 8081
+    targetPort: 8081
+  metrics:
+    port: 9091
+  config:
+    workerThreads: 8
+    cacheSize: "512MB"
+    rateLimitRps: 10000
+  resources:
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+    requests:
+      cpu: 1000m
+      memory: 1Gi
+  autoscaling:
+    minReplicas: 4
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 60
+
+# Billing Service
+billingService:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ossbs/billing-service
+  service:
+    port: 8082
+    targetPort: 8082
+  metrics:
+    port: 9092
+  config:
+    workerThreads: 4
+    batchSize: 100
+  resources:
+    limits:
+      cpu: 1500m
+      memory: 1.5Gi
+    requests:
+      cpu: 750m
+      memory: 768Mi
+  autoscaling:
+    minReplicas: 2
+    maxReplicas: 8
+
+# Account Manager
+accountManager:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ossbs/account-manager
+  service:
+    port: 8083
+    targetPort: 8083
+  metrics:
+    port: 9093
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 500m
+      memory: 512Mi
+  autoscaling:
+    minReplicas: 2
+    maxReplicas: 6
+
+# RADIUS Handler
+radiusHandler:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ossbs/radius-handler
+  service:
+    type: LoadBalancer
+    ports:
+      auth: 1812
+      accounting: 1813
+    protocol: UDP
+  metrics:
+    port: 9094
+  config:
+    secret: "radius-secret-123"
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 500m
+      memory: 512Mi
+
+# Diameter Handler
+diameterHandler:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ossbs/diameter-handler
+  service:
+    type: LoadBalancer
+    port: 3868
+    protocol: TCP
+  metrics:
+    port: 9095
+  config:
+    realm: "example.com"
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 500m
+      memory: 512Mi
+
+# Audit Service
+auditService:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ossbs/audit-service
+  service:
+    port: 8084
+    targetPort: 8084
+  metrics:
+    port: 9096
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 250m
+      memory: 256Mi
+
+# PostgreSQL (через зависимость)
+postgresql:
+  enabled: true
+  auth:
+    postgresPassword: "postgres-password"
+    username: "ossbs"
+    password: "ossbs-password"
+    database: "ossbs_main"
+  primary:
+    persistence:
+      enabled: true
+      size: 20Gi
+      storageClass: "fast-ssd"
+    resources:
+      limits:
+        cpu: 2000m
+        memory: 4Gi
+      requests:
+        cpu: 1000m
+        memory: 2Gi
+    configuration: |
+      max_connections = 200
+      shared_buffers = 1GB
+      effective_cache_size = 3GB
+      maintenance_work_mem = 256MB
+      checkpoint_completion_target = 0.9
+      wal_buffers = 32MB
+      default_statistics_target = 100
+      random_page_cost = 1.1
+      effective_io_concurrency = 200
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+# Kafka (через зависимость)
+kafka:
+  enabled: true
+  replicaCount: 3
+  persistence:
+    enabled: true
+    size: 10Gi
+    storageClass: "fast-ssd"
+  zookeeper:
+    replicaCount: 3
+    persistence:
+      enabled: true
+      size: 5Gi
+  metrics:
+    kafka:
+      enabled: true
+    jmx:
+      enabled: true
+  config: |
+    num.network.threads=8
+    num.io.threads=16
+    socket.send.buffer.bytes=102400
+    socket.receive.buffer.bytes=102400
+    socket.request.max.bytes=104857600
+    num.partitions=6
+    num.recovery.threads.per.data.dir=1
+    offsets.topic.replication.factor=3
+    transaction.state.log.replication.factor=3
+    transaction.state.log.min.isr=2
+    log.retention.hours=168
+    log.segment.bytes=1073741824
+    log.retention.check.interval.ms=300000
+    group.initial.rebalance.delay.ms=0
+
+# Redis (через зависимость)
+redis:
+  enabled: true
+  architecture: replication
+  master:
+    persistence:
+      enabled: true
+      size: 5Gi
+      storageClass: "fast-ssd"
+    resources:
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+      requests:
+        cpu: 500m
+        memory: 1Gi
+  replica:
+    replicaCount: 2
+    persistence:
+      enabled: true
+      size: 5Gi
+  auth:
+    enabled: true
+    password: "redis-password"
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+# Мониторинг
+monitoring:
+  # ServiceMonitor для Prometheus
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s
+    
+  # Prometheus
+  prometheus:
+    enabled: true
+    server:
+      retention: "30d"
+      persistentVolume:
+        enabled: true
+        size: 50Gi
+        storageClass: "fast-ssd"
+    alertmanager:
+      enabled: true
+      persistentVolume:
+        enabled: true
+        size: 2Gi
+        
+  # Grafana
+  grafana:
+    enabled: true
+    admin:
+      password: "grafana-admin"
+    persistence:
+      enabled: true
+      size: 1Gi
+    sidecar:
+      dashboards:
+        enabled: true
+        searchNamespace: ALL
+      datasources:
+        enabled: true
+
+# Логирование
+logging:
+  fluentd:
+    enabled: true
+  elasticsearch:
+    enabled: false
+  
+# Networking
+networkPolicy:
+  enabled: true
+  
+# Pod Security Context
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+
+# Security Context
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+
+# Node selection
+nodeSelector: {}
+tolerations: []
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - ossbs-system
+          topologyKey: kubernetes.io/hostname
+
+# Probes
+livenessProbe:
+  httpGet:
+    path: /health
+    port: http
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# Lifecycle hooks
+lifecycle:
+  preStop:
+    exec:
+      command:
+        - /bin/sh
+        - -c
+        - sleep 15
+
+# Environment variables
+env:
+  - name: LOG_LEVEL
+    value: "INFO"
+  - name: METRICS_ENABLED
+    value: "true"
+  - name: TRACING_ENABLED
+    value: "true"
+
+# Volume mounts
+volumeMounts:
+  - name: config
+    mountPath: /opt/ossbs/config
+    readOnly: true
+  - name: logs
+    mountPath: /opt/ossbs/logs
+  - name: tmp
+    mountPath: /tmp
+
+# Volumes
+volumes:
+  - name: config
+    configMap:
+      name: ossbs-config
+  - name: logs
+    emptyDir: {}
+  - name: tmp
+    emptyDir: {}
+
+# PodDisruptionBudget
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+  
+# Tests
+tests:
+  enabled: true
+  image:
+    repository: ossbs/tests
+    tag: latest

@@ -1,78 +1,167 @@
-# GitLab CI/CD Pipeline for OSS/BSS System
-image: ubuntu:22.04
+# GitLab CI/CD Pipeline для OSS/BSS системы
+# Высокопроизводительная альтернатива Jenkins
 
 variables:
-  DOCKER_TLS_CERTDIR: "/certs"
-  DOCKER_DRIVER: overlay2
-  POSTGRES_DB: oss_bss_test
-  POSTGRES_USER: postgres
-  POSTGRES_PASSWORD: postgres
-  POSTGRES_HOST_AUTH_METHOD: trust
+  # Docker registry
+  DOCKER_REGISTRY: $CI_REGISTRY
+  DOCKER_IMAGE_BASE: $CI_REGISTRY_IMAGE
+  DOCKER_TAG: $CI_COMMIT_REF_SLUG-$CI_PIPELINE_ID
   
-  # Registry configuration
-  REGISTRY: $CI_REGISTRY
-  IMAGE_TAG: $CI_COMMIT_SHA
+  # Build configuration
+  CMAKE_BUILD_TYPE: Release
+  ENABLE_TESTING: "ON"
+  ENABLE_METRICS: "ON"
+  ENABLE_TRACING: "ON"
   
-  # Kubernetes configuration
-  KUBE_NAMESPACE: oss-bss-$CI_ENVIRONMENT_NAME
-  HELM_RELEASE_NAME: oss-bss-$CI_ENVIRONMENT_NAME
+  # Parallel jobs
+  PARALLEL_JOBS: 4
+  
+  # Services
+  POSTGRES_USER: test
+  POSTGRES_PASSWORD: test
+  POSTGRES_DB: ossbs_test
+  REDIS_URL: redis://redis:6379
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
 
+# Build stages
 stages:
-  - prepare
-  - test
+  - pre-check
   - build
-  - security-scan
+  - test
+  - security
+  - package
   - deploy-staging
-  - integration-test
   - deploy-production
-  - post-deploy
 
-# Global before_script
-before_script:
-  - apt-get update -qq && apt-get install -y -qq git curl wget
+# Templates
+.docker_template: &docker_template
+  image: docker:20.10.16
+  services:
+    - docker:20.10.16-dind
+  variables:
+    DOCKER_DRIVER: overlay2
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    - echo $CI_REGISTRY_PASSWORD | docker login -u $CI_REGISTRY_USER --password-stdin $CI_REGISTRY
 
-# Prepare stage
-cache-dependencies:
-  stage: prepare
+.cpp_build_template: &cpp_build_template
   image: ubuntu:22.04
   before_script:
     - apt-get update -qq
-    - apt-get install -y -qq build-essential cmake pkg-config
-    - apt-get install -y -qq libboost-all-dev libpq-dev librdkafka-dev uuid-dev nlohmann-json3-dev
+    - apt-get install -y -qq
+        build-essential cmake git pkg-config
+        libboost-all-dev libpq-dev libssl-dev
+        librdkafka-dev libhiredis-dev libpoco-dev
+        clang-tidy cppcheck valgrind
+        curl wget python3 python3-pip
+    - pip3 install conan
+
+.k8s_template: &k8s_template
+  image: 
+    name: bitnami/kubectl:latest
+    entrypoint: [""]
+  before_script:
+    - kubectl config use-context $KUBE_CONTEXT
+
+# Pre-check stage
+code-quality:
+  stage: pre-check
+  <<: *cpp_build_template
   script:
+    # C++ code formatting check
+    - find src include -name "*.cpp" -o -name "*.hpp" | xargs clang-format --dry-run --Werror
+    
+    # Static analysis with clang-tidy
+    - mkdir -p build-analysis
+    - cd build-analysis
+    - cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ..
+    - run-clang-tidy -p . | tee clang-tidy-report.txt
+    
+    # Cppcheck analysis
+    - cppcheck --project=compile_commands.json --enable=all --std=c++20 --xml --xml-version=2 --output-file=cppcheck-report.xml || true
+    
+    # Check for common security issues
+    - grep -r "strcpy\|strcat\|sprintf\|gets" src/ && exit 1 || true
+    
+  artifacts:
+    reports:
+      junit: build-analysis/cppcheck-report.xml
+    paths:
+      - build-analysis/clang-tidy-report.txt
+      - build-analysis/cppcheck-report.xml
+    expire_in: 1 week
+  allow_failure: false
+
+yaml-lint:
+  stage: pre-check
+  image: python:3.9-alpine
+  before_script:
+    - pip install yamllint
+  script:
+    - yamllint -d "{extends: default, rules: {line-length: {max: 120}}}" .
+  allow_failure: true
+
+dockerfile-lint:
+  stage: pre-check
+  image: hadolint/hadolint:latest-debian
+  script:
+    - hadolint docker/*/Dockerfile
+  allow_failure: true
+
+# Build stage
+build-cpp:
+  stage: build
+  <<: *cpp_build_template
+  script:
+    # Configure build
     - mkdir -p build
     - cd build
-    - cmake -DCMAKE_BUILD_TYPE=Debug ..
-    - make -j$(nproc) --dry-run
-  cache:
-    key: dependencies-$CI_COMMIT_REF_SLUG
-    paths:
-      - build/
+    - cmake -DCMAKE_BUILD_TYPE=$CMAKE_BUILD_TYPE
+            -DBUILD_TESTING=$ENABLE_TESTING
+            -DENABLE_METRICS=$ENABLE_METRICS
+            -DENABLE_TRACING=$ENABLE_TRACING
+            -DCMAKE_CXX_FLAGS="-O3 -march=native"
+            ..
+    
+    # Build project
+    - make -j$PARALLEL_JOBS
+    
+    # Verify all binaries were built
+    - |
+      for service in rating-engine billing-service account-manager radius-handler diameter-handler audit-service api-gateway; do
+        if [ ! -f "src/$service/$service" ]; then
+          echo "ERROR: $service binary not found!"
+          exit 1
+        fi
+        echo "✓ $service built successfully"
+      done
+    
   artifacts:
     paths:
       - build/
-    expire_in: 1 hour
+    expire_in: 2 hours
 
 # Test stage
 unit-tests:
   stage: test
-  image: ubuntu:22.04
+  <<: *cpp_build_template
   services:
     - postgres:15-alpine
     - redis:7-alpine
-  before_script:
-    - apt-get update -qq
-    - apt-get install -y -qq build-essential cmake pkg-config
-    - apt-get install -y -qq libboost-all-dev libpq-dev librdkafka-dev uuid-dev nlohmann-json3-dev
-    - apt-get install -y -qq libgtest-dev libgmock-dev
-  dependencies:
-    - cache-dependencies
+  variables:
+    POSTGRES_HOST_AUTH_METHOD: trust
+  needs: ["build-cpp"]
   script:
     - cd build
-    - cmake -DCMAKE_BUILD_TYPE=Debug -DENABLE_TESTING=ON ..
-    - make -j$(nproc)
-    - ctest --output-on-failure --verbose
-  coverage: '/Total coverage: \d+\.\d+%/'
+    - ctest --output-on-failure --parallel $PARALLEL_JOBS
+    
+    # Generate coverage report if enabled
+    - |
+      if [ "$ENABLE_COVERAGE" = "ON" ]; then
+        make coverage
+        lcov --list coverage.info
+      fi
+    
   artifacts:
     reports:
       junit: build/test-results.xml
@@ -80,303 +169,438 @@ unit-tests:
         coverage_format: cobertura
         path: build/coverage.xml
     paths:
-      - build/test-results/
       - build/coverage/
     expire_in: 1 week
+  coverage: '/lines......: \d+\.\d+%/'
 
-static-analysis:
-  stage: test
-  image: ubuntu:22.04
-  before_script:
-    - apt-get update -qq
-    - apt-get install -y -qq clang-tidy cppcheck
-  script:
-    - find src/ -name "*.cpp" -o -name "*.hpp" | xargs cppcheck --enable=all --xml --xml-version=2 2> cppcheck-report.xml
-    - find src/ -name "*.cpp" | xargs clang-tidy -checks='-*,readability-*,performance-*,modernize-*' > clang-tidy-report.txt
-  artifacts:
-    reports:
-      codequality: cppcheck-report.xml
-    paths:
-      - cppcheck-report.xml
-      - clang-tidy-report.txt
-    expire_in: 1 week
-
-lint-check:
-  stage: test
-  image: ubuntu:22.04
-  before_script:
-    - apt-get update -qq
-    - apt-get install -y -qq clang-format
-  script:
-    - find src/ -name "*.cpp" -o -name "*.hpp" | xargs clang-format -i
-    - git diff --exit-code || (echo "Code formatting issues found. Please run clang-format." && exit 1)
-
-# Build stage
-build-rating-engine:
-  stage: build
-  image: docker:20.10.16
-  services:
-    - docker:20.10.16-dind
-  before_script:
-    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
-  script:
-    - docker build -t $REGISTRY/rating-engine:$IMAGE_TAG -f Dockerfile.rating-engine .
-    - docker push $REGISTRY/rating-engine:$IMAGE_TAG
-    - docker tag $REGISTRY/rating-engine:$IMAGE_TAG $REGISTRY/rating-engine:latest
-    - docker push $REGISTRY/rating-engine:latest
-  only:
-    - main
-    - develop
-    - merge_requests
-
-build-billing-service:
-  stage: build
-  image: docker:20.10.16
-  services:
-    - docker:20.10.16-dind
-  before_script:
-    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
-  script:
-    - docker build -t $REGISTRY/billing-service:$IMAGE_TAG -f Dockerfile.billing-service .
-    - docker push $REGISTRY/billing-service:$IMAGE_TAG
-    - docker tag $REGISTRY/billing-service:$IMAGE_TAG $REGISTRY/billing-service:latest
-    - docker push $REGISTRY/billing-service:latest
-  only:
-    - main
-    - develop
-    - merge_requests
-
-build-customer-service:
-  stage: build
-  image: docker:20.10.16
-  services:
-    - docker:20.10.16-dind
-  before_script:
-    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
-  script:
-    - docker build -t $REGISTRY/customer-service:$IMAGE_TAG -f Dockerfile.customer-service .
-    - docker push $REGISTRY/customer-service:$IMAGE_TAG
-    - docker tag $REGISTRY/customer-service:$IMAGE_TAG $REGISTRY/customer-service:latest
-    - docker push $REGISTRY/customer-service:latest
-  only:
-    - main
-    - develop
-    - merge_requests
-
-build-radius-server:
-  stage: build
-  image: docker:20.10.16
-  services:
-    - docker:20.10.16-dind
-  before_script:
-    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
-  script:
-    - docker build -t $REGISTRY/radius-server:$IMAGE_TAG -f Dockerfile.radius-server .
-    - docker push $REGISTRY/radius-server:$IMAGE_TAG
-    - docker tag $REGISTRY/radius-server:$IMAGE_TAG $REGISTRY/radius-server:latest
-    - docker push $REGISTRY/radius-server:latest
-  only:
-    - main
-    - develop
-    - merge_requests
-
-build-diameter-server:
-  stage: build
-  image: docker:20.10.16
-  services:
-    - docker:20.10.16-dind
-  before_script:
-    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
-  script:
-    - docker build -t $REGISTRY/diameter-server:$IMAGE_TAG -f Dockerfile.diameter-server .
-    - docker push $REGISTRY/diameter-server:$IMAGE_TAG
-    - docker tag $REGISTRY/diameter-server:$IMAGE_TAG $REGISTRY/diameter-server:latest
-    - docker push $REGISTRY/diameter-server:latest
-  only:
-    - main
-    - develop
-    - merge_requests
-
-# Security scanning
-security-scan:
-  stage: security-scan
-  image: aquasec/trivy:latest
-  script:
-    - trivy image --format json --output security-report.json $REGISTRY/rating-engine:$IMAGE_TAG
-    - trivy image --format json --output security-report-billing.json $REGISTRY/billing-service:$IMAGE_TAG
-    - trivy image --format json --output security-report-customer.json $REGISTRY/customer-service:$IMAGE_TAG
-  artifacts:
-    reports:
-      container_scanning: security-report.json
-    paths:
-      - security-report*.json
-    expire_in: 1 week
-  dependencies:
-    - build-rating-engine
-    - build-billing-service
-    - build-customer-service
-  only:
-    - main
-    - develop
-
-# Deployment stages
-.deploy_template: &deploy_template
-  image: alpine/helm:3.12.0
-  before_script:
-    - apk add --no-cache curl kubectl
-    - kubectl version --client
-    - helm version
-    - kubectl config use-context $KUBE_CONTEXT
-  script:
-    - helm dependency update deployments/kubernetes/helm/
-    - |
-      helm upgrade --install $HELM_RELEASE_NAME deployments/kubernetes/helm/ \
-        --namespace $KUBE_NAMESPACE \
-        --create-namespace \
-        --set global.imageRegistry=$REGISTRY \
-        --set global.environment=$CI_ENVIRONMENT_NAME \
-        --set services.ratingEngine.image.tag=$IMAGE_TAG \
-        --set services.billingService.image.tag=$IMAGE_TAG \
-        --set services.customerService.image.tag=$IMAGE_TAG \
-        --set services.radiusServer.image.tag=$IMAGE_TAG \
-        --set services.diameterServer.image.tag=$IMAGE_TAG \
-        --wait --timeout=600s
-    - kubectl get pods -n $KUBE_NAMESPACE
-
-deploy-staging:
-  <<: *deploy_template
-  stage: deploy-staging
-  environment:
-    name: staging
-    url: https://staging.api.oss-bss.example.com
-    kubernetes:
-      namespace: oss-bss-staging
-  variables:
-    KUBE_CONTEXT: staging
-  dependencies:
-    - build-rating-engine
-    - build-billing-service
-    - build-customer-service
-    - build-radius-server
-    - build-diameter-server
-  only:
-    - develop
-
-deploy-production:
-  <<: *deploy_template
-  stage: deploy-production
-  environment:
-    name: production
-    url: https://api.oss-bss.example.com
-    kubernetes:
-      namespace: oss-bss-production
-  variables:
-    KUBE_CONTEXT: production
-  dependencies:
-    - build-rating-engine
-    - build-billing-service
-    - build-customer-service
-    - build-radius-server
-    - build-diameter-server
-  when: manual
-  only:
-    - main
-
-# Integration tests
 integration-tests:
-  stage: integration-test
-  image: curlimages/curl:latest
+  stage: test
+  <<: *cpp_build_template
+  services:
+    - postgres:15-alpine
+    - redis:7-alpine
+    - confluentinc/cp-zookeeper:7.4.0
+    - confluentinc/cp-kafka:7.4.0
+  variables:
+    POSTGRES_HOST_AUTH_METHOD: trust
+    ZOOKEEPER_CLIENT_PORT: 2181
+    KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+    KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+  needs: ["build-cpp"]
   script:
-    - sleep 60 # Wait for services to be ready
-    - curl -f https://staging.api.oss-bss.example.com/rating/health
-    - curl -f https://staging.api.oss-bss.example.com/billing/health
-    - curl -f https://staging.api.oss-bss.example.com/customer/health
-  environment:
-    name: staging
-  dependencies:
-    - deploy-staging
-  only:
-    - develop
+    # Wait for services to be ready
+    - sleep 30
+    
+    # Run integration tests
+    - cd build
+    - ./tests/integration/run-integration-tests.sh
+    
+  artifacts:
+    reports:
+      junit: build/integration-test-results.xml
+    expire_in: 1 week
+  allow_failure: false
 
 performance-tests:
-  stage: integration-test
-  image: loadimpact/k6:latest
+  stage: test
+  <<: *cpp_build_template
+  services:
+    - postgres:15-alpine
+    - redis:7-alpine
+  variables:
+    POSTGRES_HOST_AUTH_METHOD: trust
+  needs: ["build-cpp"]
   script:
-    - k6 run --out json=performance-results.json tests/performance/load-test.js
+    - cd build
+    
+    # Performance benchmarks
+    - ./tests/performance/rating-engine-benchmark --benchmark_format=json --benchmark_out=perf-results.json
+    - ./tests/performance/billing-service-benchmark --benchmark_format=json --benchmark_out=billing-perf-results.json
+    
+    # Load testing
+    - |
+      if [ "$CI_COMMIT_REF_NAME" = "main" ] || [ "$CI_COMMIT_REF_NAME" = "develop" ]; then
+        echo "Running load tests..."
+        ./tests/performance/load-test.sh
+      fi
+    
+  artifacts:
+    paths:
+      - build/perf-results.json
+      - build/billing-perf-results.json
+      - build/load-test-results/
+    expire_in: 1 week
+  only:
+    - main
+    - develop
+
+# Security stage
+dependency-check:
+  stage: security
+  image: owasp/dependency-check:latest
+  script:
+    - /usr/share/dependency-check/bin/dependency-check.sh
+        --project "OSS/BSS System"
+        --scan .
+        --format XML
+        --out dependency-check-report.xml
+        --suppression .dependency-check-suppressions.xml
   artifacts:
     reports:
-      performance: performance-results.json
-    paths:
-      - performance-results.json
+      dependency_scanning: dependency-check-report.xml
     expire_in: 1 week
+  allow_failure: true
+
+secrets-scan:
+  stage: security
+  image: 
+    name: trufflesecurity/trufflehog:latest
+    entrypoint: [""]
+  script:
+    - trufflehog git file://. --json > secrets-report.json || true
+    - |
+      if [ -s secrets-report.json ]; then
+        echo "🚨 Potential secrets found!"
+        cat secrets-report.json
+        exit 1
+      else
+        echo "✅ No secrets detected"
+      fi
+  artifacts:
+    paths:
+      - secrets-report.json
+    expire_in: 1 week
+  allow_failure: false
+
+# Package stage
+.docker_build_template: &docker_build_service
+  stage: package
+  <<: *docker_template
+  needs: ["build-cpp"]
+  script:
+    - SERVICE_NAME=$SERVICE
+    - IMAGE_NAME=$DOCKER_IMAGE_BASE/$SERVICE_NAME:$DOCKER_TAG
+    - LATEST_IMAGE=$DOCKER_IMAGE_BASE/$SERVICE_NAME:latest
+    
+    # Build Docker image
+    - docker build 
+        -t $IMAGE_NAME
+        -t $LATEST_IMAGE
+        -f docker/$SERVICE_NAME/Dockerfile
+        --build-arg BUILD_VERSION=$CI_PIPELINE_ID
+        --build-arg GIT_COMMIT=$CI_COMMIT_SHA
+        .
+    
+    # Security scan with Trivy
+    - |
+      if command -v trivy >/dev/null 2>&1; then
+        trivy image --exit-code 0 --severity HIGH,CRITICAL --format json --output trivy-report.json $IMAGE_NAME || true
+      fi
+    
+    # Push images
+    - docker push $IMAGE_NAME
+    - |
+      if [ "$CI_COMMIT_REF_NAME" = "main" ]; then
+        docker push $LATEST_IMAGE
+      fi
+    
+  artifacts:
+    paths:
+      - trivy-report.json
+    expire_in: 1 week
+
+docker:rating-engine:
+  <<: *docker_build_service
+  variables:
+    SERVICE: rating-engine
+
+docker:billing-service:
+  <<: *docker_build_service
+  variables:
+    SERVICE: billing-service
+
+docker:account-manager:
+  <<: *docker_build_service
+  variables:
+    SERVICE: account-manager
+
+docker:api-gateway:
+  <<: *docker_build_service
+  variables:
+    SERVICE: api-gateway
+
+docker:radius-handler:
+  <<: *docker_build_service
+  variables:
+    SERVICE: radius-handler
+
+docker:diameter-handler:
+  <<: *docker_build_service
+  variables:
+    SERVICE: diameter-handler
+
+docker:audit-service:
+  <<: *docker_build_service
+  variables:
+    SERVICE: audit-service
+
+# Werf build (alternative to Docker)
+werf-build:
+  stage: package
+  image: 
+    name: flant/werf:latest
+    entrypoint: [""]
+  needs: ["build-cpp"]
+  script:
+    - source $(werf ci-env gitlab --as-file)
+    - werf build --repo $CI_REGISTRY_IMAGE
+  only:
+    - main
+    - develop
+
+# Deploy staging
+deploy:staging:
+  stage: deploy-staging
+  <<: *k8s_template
+  needs: 
+    - docker:rating-engine
+    - docker:billing-service
+    - docker:account-manager
+    - docker:api-gateway
+  script:
+    # Update Helm values for staging
+    - |
+      cat > values-staging-override.yaml << EOF
+      global:
+        imageTag: $DOCKER_TAG
+        environment: staging
+      
+      replicaCount: 1
+      
+      resources:
+        limits:
+          cpu: 1000m
+          memory: 1Gi
+        requests:
+          cpu: 500m
+          memory: 512Mi
+      
+      ingress:
+        hosts:
+          - host: ossbs-staging.company.com
+      EOF
+    
+    # Deploy to staging
+    - helm upgrade --install ossbs-staging k8s/helm/ossbs-chart
+        -f k8s/helm/values-staging.yaml
+        -f values-staging-override.yaml
+        --namespace ossbs-staging
+        --create-namespace
+        --wait
+        --timeout 10m
+    
+    # Verify deployment
+    - kubectl get pods -n ossbs-staging
+    - kubectl rollout status deployment -n ossbs-staging --timeout=300s
+    
+    # Run smoke tests
+    - |
+      kubectl run smoke-test --rm -i --restart=Never \
+        --image=curlimages/curl:latest \
+        -- curl -f http://ossbs-staging.company.com/health
+    
   environment:
     name: staging
-  dependencies:
-    - deploy-staging
+    url: https://ossbs-staging.company.com
   only:
     - develop
 
-# Post-deployment
-notify-slack:
-  stage: post-deploy
-  image: alpine:latest
-  before_script:
-    - apk add --no-cache curl
+# Deploy production
+deploy:production:
+  stage: deploy-production
+  <<: *k8s_template
+  needs:
+    - docker:rating-engine
+    - docker:billing-service
+    - docker:account-manager
+    - docker:api-gateway
   script:
-    - |
-      curl -X POST -H 'Content-type: application/json' \
-        --data "{\"text\":\"🚀 OSS/BSS System deployed to $CI_ENVIRONMENT_NAME\n\nCommit: $CI_COMMIT_SHA\nBranch: $CI_COMMIT_REF_NAME\nURL: $CI_ENVIRONMENT_URL\"}" \
-        $SLACK_WEBHOOK_URL
-  dependencies:
-    - deploy-staging
-    - deploy-production
-  only:
-    - main
-    - develop
-  when: on_success
-
-update-monitoring:
-  stage: post-deploy
-  image: alpine/helm:3.12.0
-  before_script:
-    - apk add --no-cache kubectl
-  script:
-    - kubectl annotate deployment rating-engine deployment.kubernetes.io/revision- -n $KUBE_NAMESPACE
-    - kubectl patch deployment rating-engine -n $KUBE_NAMESPACE -p '{"spec":{"template":{"metadata":{"annotations":{"deployment.kubernetes.io/revision":"'"$CI_PIPELINE_ID"'"}}}}}'
-  dependencies:
-    - deploy-staging
-    - deploy-production
-  only:
-    - main
-    - develop
-  when: on_success
-
-# Rollback job (manual)
-rollback:
-  stage: post-deploy
-  image: alpine/helm:3.12.0
-  before_script:
-    - apk add --no-cache kubectl
-  script:
-    - helm rollback $HELM_RELEASE_NAME -n $KUBE_NAMESPACE
+    # Blue-Green deployment script
+    - ./scripts/deploy/blue-green-deploy.sh
+        --registry $CI_REGISTRY_IMAGE
+        --tag $DOCKER_TAG
+        --namespace ossbs-production
+    
+    # Verify deployment
+    - ./scripts/deploy/verify-deployment.sh --namespace ossbs-production
+    
+    # Update monitoring dashboards
+    - ./scripts/deploy/update-dashboards.sh
+    
+  environment:
+    name: production
+    url: https://ossbs.company.com
   when: manual
   only:
     - main
-    - develop
+
+# Rollback production (manual)
+rollback:production:
+  stage: deploy-production
+  <<: *k8s_template
+  script:
+    - helm rollback ossbs-production --namespace ossbs-production
+    - kubectl rollout status deployment -n ossbs-production --timeout=300s
+  environment:
+    name: production
+  when: manual
+  only:
+    - main
 
 # Cleanup old images
-cleanup-registry:
-  stage: post-deploy
-  image: alpine:latest
+cleanup:registry:
+  stage: deploy-production
+  image: 
+    name: alpine/curl:latest
+    entrypoint: [""]
+  script:
+    # Delete images older than 30 days
+    - |
+      curl -H "PRIVATE-TOKEN: $CI_JOB_TOKEN" \
+           -X DELETE \
+           "$CI_API_V4_URL/projects/$CI_PROJECT_ID/registry/repositories/*/tags?keep_n=10&older_than=30d"
+  only:
+    - schedules
+  when: manual
+
+# Performance monitoring
+performance:monitoring:
+  stage: deploy-production
+  image: python:3.9-alpine
   before_script:
-    - apk add --no-cache curl jq
+    - pip install requests prometheus-client
+  script:
+    - python3 scripts/monitoring/performance-check.py
+        --prometheus-url https://prometheus.company.com
+        --alert-webhook $SLACK_WEBHOOK_URL
+  artifacts:
+    reports:
+      performance: performance-report.json
+  only:
+    - schedules
+
+# Database migrations
+db:migrate:
+  stage: deploy-staging
+  image: postgres:15-alpine
+  services:
+    - postgres:15-alpine
+  variables:
+    POSTGRES_HOST_AUTH_METHOD: trust
+  script:
+    # Run migrations
+    - psql -h postgres -U postgres -c "CREATE DATABASE IF NOT EXISTS ossbs_staging;"
+    - ./scripts/db/migrate.sh --environment staging
+    
+    # Verify migrations
+    - ./scripts/db/verify-migrations.sh --environment staging
+  only:
+    - develop
+    - main
+
+# Stress testing (scheduled)
+stress:test:
+  stage: test
+  image: loadimpact/k6:latest
+  script:
+    # High load stress test
+    - k6 run --vus 1000 --duration 5m tests/stress/load-test.js
+    
+    # Chaos engineering test
+    - k6 run tests/stress/chaos-test.js
+  artifacts:
+    paths:
+      - stress-test-results.json
+  only:
+    - schedules
+
+# Generate release notes
+release:notes:
+  stage: deploy-production
+  image: alpine/git:latest
+  script:
+    # Generate changelog
+    - git log --pretty=format:"- %s (%h)" $CI_COMMIT_BEFORE_SHA..$CI_COMMIT_SHA > RELEASE_NOTES.md
+    
+    # Create GitLab release
+    - |
+      curl -X POST \
+           -H "PRIVATE-TOKEN: $CI_JOB_TOKEN" \
+           -H "Content-Type: application/json" \
+           -d "{\"name\":\"Release $CI_COMMIT_TAG\",\"tag_name\":\"$CI_COMMIT_TAG\",\"description\":\"$(cat RELEASE_NOTES.md)\"}" \
+           "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases"
+  artifacts:
+    paths:
+      - RELEASE_NOTES.md
+  only:
+    - tags
+
+# Notifications
+.notification_template: &notification_template
+  image: alpine/curl:latest
   script:
     - |
-      # Keep only last 10 images per service
-      for service in rating-engine billing-service customer-service radius-server diameter-server; do
-        echo "Cleaning up $service images..."
-        # Implementation would depend on your registry API
-      done
-  when: manual
+      if [ "$CI_PIPELINE_STATUS" = "success" ]; then
+        STATUS_EMOJI="✅"
+        COLOR="good"
+      else
+        STATUS_EMOJI="❌"
+        COLOR="danger"
+      fi
+      
+      curl -X POST $SLACK_WEBHOOK_URL \
+           -H 'Content-type: application/json' \
+           -d "{
+             \"color\": \"$COLOR\",
+             \"text\": \"$STATUS_EMOJI Pipeline $CI_PIPELINE_STATUS: $CI_PROJECT_NAME\",
+             \"fields\": [
+               {\"title\": \"Branch\", \"value\": \"$CI_COMMIT_REF_NAME\", \"short\": true},
+               {\"title\": \"Commit\", \"value\": \"$CI_COMMIT_SHA\", \"short\": true},
+               {\"title\": \"Author\", \"value\": \"$GITLAB_USER_NAME\", \"short\": true},
+               {\"title\": \"Pipeline\", \"value\": \"<$CI_PIPELINE_URL|#$CI_PIPELINE_ID>\", \"short\": true}
+             ]
+           }"
+
+notify:success:
+  <<: *notification_template
+  stage: deploy-production
+  when: on_success
   only:
     - main
+    - develop
+
+notify:failure:
+  <<: *notification_template
+  stage: deploy-production
+  when: on_failure
+  only:
+    - main
+    - develop
+
+# Cache configuration
+cache:
+  key: "$CI_COMMIT_REF_SLUG"
+  paths:
+    - build/
+    - .conan/
+    - node_modules/
+  policy: pull-push
+
+# Include additional pipeline configurations
+include:
+  - local: '.gitlab-ci-security.yml'
+  - local: '.gitlab-ci-performance.yml'
+  - template: Security/SAST.gitlab-ci.yml
+  - template: Security/Container-Scanning.gitlab-ci.yml
+  - template: Security/Dependency-Scanning.gitlab-ci.yml

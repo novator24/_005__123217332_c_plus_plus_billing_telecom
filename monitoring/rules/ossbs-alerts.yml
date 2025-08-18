@@ -1,0 +1,331 @@
+# OSS/BSS System Alert Rules
+groups:
+  - name: ossbs-sla-alerts
+    interval: 30s
+    rules:
+      # High Error Rate Alerts
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_failed_total[5m])) by (service) /
+            sum(rate(http_requests_total[5m])) by (service)
+          ) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+          service: "{{ $labels.service }}"
+        annotations:
+          summary: "High error rate detected for {{ $labels.service }}"
+          description: "Error rate is {{ $value | humanizePercentage }} for service {{ $labels.service }}"
+
+      # High Latency Alerts
+      - alert: HighLatency
+        expr: |
+          histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[5m])) by (le, service)) > 1.0
+        for: 5m
+        labels:
+          severity: warning
+          service: "{{ $labels.service }}"
+        annotations:
+          summary: "High latency detected for {{ $labels.service }}"
+          description: "99th percentile latency is {{ $value }}s for service {{ $labels.service }}"
+
+      # Rating Engine Specific Alerts
+      - alert: RatingEngineHighLatency
+        expr: |
+          histogram_quantile(0.95, sum(rate(rating_duration_seconds_bucket[5m])) by (le)) > 0.1
+        for: 3m
+        labels:
+          severity: warning
+          service: "rating-engine"
+        annotations:
+          summary: "Rating engine high latency"
+          description: "95th percentile rating latency is {{ $value }}s"
+
+      - alert: RatingCacheMissRateHigh
+        expr: |
+          (
+            sum(rate(rating_cache_misses_total[5m])) /
+            (sum(rate(rating_cache_hits_total[5m])) + sum(rate(rating_cache_misses_total[5m])))
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          service: "rating-engine"
+        annotations:
+          summary: "High rating cache miss rate"
+          description: "Cache miss rate is {{ $value | humanizePercentage }}"
+
+  - name: ossbs-infrastructure-alerts
+    interval: 30s
+    rules:
+      # Database Alerts
+      - alert: DatabaseConnectionPoolExhausted
+        expr: db_connections_active >= db_connections_max * 0.9
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Database connection pool nearly exhausted"
+          description: "{{ $labels.instance }} has {{ $value }} active connections"
+
+      - alert: DatabaseSlowQueries
+        expr: |
+          histogram_quantile(0.95, sum(rate(db_query_duration_seconds_bucket[5m])) by (le)) > 5.0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Database slow queries detected"
+          description: "95th percentile query time is {{ $value }}s"
+
+      # Kafka Alerts
+      - alert: KafkaConsumerLag
+        expr: kafka_consumer_lag_sum > 10000
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High Kafka consumer lag"
+          description: "Consumer lag is {{ $value }} messages for {{ $labels.topic }}"
+
+      - alert: KafkaPartitionOffline
+        expr: kafka_partition_online == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kafka partition offline"
+          description: "Partition {{ $labels.partition }} of topic {{ $labels.topic }} is offline"
+
+      # Redis Alerts
+      - alert: RedisHighMemoryUsage
+        expr: redis_memory_used_bytes / redis_memory_max_bytes > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis high memory usage"
+          description: "Redis memory usage is {{ $value | humanizePercentage }}"
+
+      - alert: RedisConnectionsHigh
+        expr: redis_connected_clients > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High number of Redis connections"
+          description: "{{ $value }} connections to Redis"
+
+  - name: ossbs-resource-alerts
+    interval: 30s
+    rules:
+      # CPU Alerts
+      - alert: HighCPUUsage
+        expr: |
+          (
+            1 - (
+              avg by (instance) (
+                irate(node_cpu_seconds_total{mode="idle"}[5m])
+              )
+            )
+          ) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU usage on {{ $labels.instance }}"
+          description: "CPU usage is {{ $value | humanizePercentage }}"
+
+      # Memory Alerts
+      - alert: HighMemoryUsage
+        expr: |
+          (
+            1 - (
+              node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes
+            )
+          ) > 0.9
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High memory usage on {{ $labels.instance }}"
+          description: "Memory usage is {{ $value | humanizePercentage }}"
+
+      # Disk Alerts
+      - alert: DiskSpaceLow
+        expr: |
+          (
+            1 - (
+              node_filesystem_avail_bytes{fstype!="tmpfs"} /
+              node_filesystem_size_bytes{fstype!="tmpfs"}
+            )
+          ) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Low disk space on {{ $labels.instance }}"
+          description: "Disk usage is {{ $value | humanizePercentage }} on {{ $labels.mountpoint }}"
+
+      # Network Alerts
+      - alert: HighNetworkErrors
+        expr: |
+          rate(node_network_receive_errs_total[5m]) + rate(node_network_transmit_errs_total[5m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High network errors on {{ $labels.instance }}"
+          description: "{{ $value }} network errors per second on {{ $labels.device }}"
+
+  - name: ossbs-business-alerts
+    interval: 30s
+    rules:
+      # Business Logic Alerts
+      - alert: LowAccountBalances
+        expr: sum(account_balance_total) < 1000000  # Less than 1M units
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Low total account balances"
+          description: "Total account balance is {{ $value }}"
+
+      - alert: HighBillingFailureRate
+        expr: |
+          (
+            sum(rate(billing_transactions_failed_total[5m])) /
+            sum(rate(billing_transactions_total[5m]))
+          ) > 0.05
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High billing failure rate"
+          description: "Billing failure rate is {{ $value | humanizePercentage }}"
+
+      - alert: RADIUSAuthenticationFailures
+        expr: |
+          (
+            sum(rate(radius_requests_failed_total{type="auth"}[5m])) /
+            sum(rate(radius_requests_total{type="auth"}[5m]))
+          ) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High RADIUS authentication failure rate"
+          description: "RADIUS auth failure rate is {{ $value | humanizePercentage }}"
+
+      - alert: DiameterCreditControlFailures
+        expr: |
+          (
+            sum(rate(diameter_requests_failed_total{command="credit_control"}[5m])) /
+            sum(rate(diameter_requests_total{command="credit_control"}[5m]))
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High Diameter credit control failure rate"
+          description: "Credit control failure rate is {{ $value | humanizePercentage }}"
+
+  - name: ossbs-availability-alerts
+    interval: 30s
+    rules:
+      # Service Availability
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service {{ $labels.job }} is down"
+          description: "Service {{ $labels.job }} on {{ $labels.instance }} has been down for more than 1 minute"
+
+      - alert: ServiceHealthcheckFailing
+        expr: healthcheck_status == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service healthcheck failing for {{ $labels.service }}"
+          description: "Healthcheck for {{ $labels.service }} has been failing"
+
+      # Kubernetes Specific Alerts
+      - alert: PodCrashLooping
+        expr: |
+          increase(kube_pod_container_status_restarts_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pod {{ $labels.pod }} is crash looping"
+          description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is restarting frequently"
+
+      - alert: PodNotReady
+        expr: |
+          kube_pod_status_ready{condition="false"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pod {{ $labels.pod }} not ready"
+          description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} has been not ready for more than 5 minutes"
+
+  - name: ossbs-capacity-alerts
+    interval: 60s
+    rules:
+      # Capacity Planning Alerts
+      - alert: HighThroughputGrowth
+        expr: |
+          (
+            (
+              sum(rate(http_requests_total[1h])) -
+              sum(rate(http_requests_total[1h] offset 24h))
+            ) / sum(rate(http_requests_total[1h] offset 24h))
+          ) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High throughput growth detected"
+          description: "Request rate has grown by {{ $value | humanizePercentage }} compared to 24h ago"
+
+      - alert: QueueSizeGrowing
+        expr: |
+          deriv(rating_queue_size[30m]) > 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rating queue size is growing"
+          description: "Rating queue is growing at {{ $value }} requests per minute"
+
+  - name: ossbs-security-alerts
+    interval: 30s
+    rules:
+      # Security Alerts
+      - alert: TooManyFailedLogins
+        expr: |
+          sum(rate(authentication_failures_total[5m])) by (source_ip) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Too many failed login attempts from {{ $labels.source_ip }}"
+          description: "{{ $value }} failed login attempts per second from {{ $labels.source_ip }}"
+
+      - alert: UnusualRequestPattern
+        expr: |
+          (
+            sum(rate(http_requests_total[5m])) by (instance) /
+            avg_over_time(sum(rate(http_requests_total[5m])) by (instance)[1h:5m])
+          ) > 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Unusual request pattern detected on {{ $labels.instance }}"
+          description: "Request rate is {{ $value }}x higher than usual"

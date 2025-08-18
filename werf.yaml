@@ -1,0 +1,328 @@
+configVersion: 1
+project: ossbs-system
+gitWorktree:
+  forceShallowClone: true
+
+---
+# Base image с общими зависимостями
+image: base
+dockerfile: |
+  FROM ubuntu:22.04
+  
+  # Установка runtime зависимостей
+  RUN apt-get update && apt-get install -y \
+      libboost-system1.74.0 \
+      libboost-thread1.74.0 \
+      libboost-filesystem1.74.0 \
+      libboost-program-options1.74.0 \
+      libboost-log1.74.0 \
+      libboost-chrono1.74.0 \
+      libboost-regex1.74.0 \
+      libboost-serialization1.74.0 \
+      libpq5 \
+      libssl3 \
+      librdkafka1 \
+      libhiredis0.14 \
+      libpoco-foundation70 \
+      libpoco-net70 \
+      libpoco-netssl70 \
+      libpoco-json70 \
+      libpoco-xml70 \
+      ca-certificates \
+      curl \
+      && rm -rf /var/lib/apt/lists/* \
+      && groupadd -r ossbs \
+      && useradd -r -g ossbs ossbs \
+      && mkdir -p /opt/ossbs/{bin,config,logs,data} \
+      && chown -R ossbs:ossbs /opt/ossbs
+
+---
+# Builder image для сборки приложений
+image: builder
+from: ubuntu:22.04
+dockerfile: |
+  FROM ubuntu:22.04
+  
+  # Установка build зависимостей
+  RUN apt-get update && apt-get install -y \
+      build-essential \
+      cmake \
+      git \
+      pkg-config \
+      libboost-all-dev \
+      libpq-dev \
+      libssl-dev \
+      librdkafka-dev \
+      libhiredis-dev \
+      libpoco-dev \
+      && rm -rf /var/lib/apt/lists/*
+  
+  WORKDIR /build
+git:
+  - add: /
+    to: /build
+    excludePaths:
+      - .git
+      - build*
+      - tests
+      - docs
+      - "*.md"
+      - .werf
+shell:
+  beforeInstall:
+    - mkdir -p /build/build
+    - cd /build/build
+  install:
+    - cd /build/build
+    - |
+      cmake -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_METRICS=ON \
+            -DENABLE_TRACING=ON \
+            ..
+    - make -j$(nproc)
+
+---
+# API Gateway
+image: api-gateway
+fromImage: base
+docker:
+  EXPOSE: ["8080", "9090"]
+  USER: ossbs
+  WORKDIR: /opt/ossbs
+  ENTRYPOINT: ["/opt/ossbs/bin/api-gateway-entrypoint.sh"]
+  CMD: ["/opt/ossbs/bin/api-gateway"]
+  ENV:
+    SERVICE_NAME: api-gateway
+    LOG_LEVEL: INFO
+    METRICS_ENABLED: "true"
+    TRACING_ENABLED: "true"
+  HEALTHCHECK:
+    test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 5s
+import:
+  - image: builder
+    add: /build/build/src/api-gateway/api-gateway
+    to: /opt/ossbs/bin/
+    after: install
+git:
+  - add: /config/templates/api-gateway.yml
+    to: /opt/ossbs/config/
+  - add: /scripts/docker/api-gateway-entrypoint.sh
+    to: /opt/ossbs/bin/
+shell:
+  install:
+    - chmod +x /opt/ossbs/bin/api-gateway-entrypoint.sh
+
+---
+# Rating Engine
+image: rating-engine
+fromImage: base
+docker:
+  EXPOSE: ["8081", "9091"]
+  USER: ossbs
+  WORKDIR: /opt/ossbs
+  ENTRYPOINT: ["/opt/ossbs/bin/rating-engine-entrypoint.sh"]
+  CMD: ["/opt/ossbs/bin/rating-engine"]
+  ENV:
+    SERVICE_NAME: rating-engine
+    LOG_LEVEL: INFO
+    METRICS_ENABLED: "true"
+    TRACING_ENABLED: "true"
+  HEALTHCHECK:
+    test: ["CMD", "curl", "-f", "http://localhost:8081/health"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 5s
+import:
+  - image: builder
+    add: /build/build/src/rating-engine/rating-engine
+    to: /opt/ossbs/bin/
+    after: install
+git:
+  - add: /config/templates/rating-engine.yml
+    to: /opt/ossbs/config/
+  - add: /scripts/docker/rating-engine-entrypoint.sh
+    to: /opt/ossbs/bin/
+shell:
+  install:
+    - chmod +x /opt/ossbs/bin/rating-engine-entrypoint.sh
+
+---
+# Billing Service
+image: billing-service
+fromImage: base
+docker:
+  EXPOSE: ["8082", "9092"]
+  USER: ossbs
+  WORKDIR: /opt/ossbs
+  ENTRYPOINT: ["/opt/ossbs/bin/billing-service-entrypoint.sh"]
+  CMD: ["/opt/ossbs/bin/billing-service"]
+  ENV:
+    SERVICE_NAME: billing-service
+    LOG_LEVEL: INFO
+    METRICS_ENABLED: "true"
+    TRACING_ENABLED: "true"
+  HEALTHCHECK:
+    test: ["CMD", "curl", "-f", "http://localhost:8082/health"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 5s
+import:
+  - image: builder
+    add: /build/build/src/billing-service/billing-service
+    to: /opt/ossbs/bin/
+    after: install
+git:
+  - add: /config/templates/billing-service.yml
+    to: /opt/ossbs/config/
+  - add: /scripts/docker/billing-service-entrypoint.sh
+    to: /opt/ossbs/bin/
+shell:
+  install:
+    - chmod +x /opt/ossbs/bin/billing-service-entrypoint.sh
+
+---
+# Account Manager
+image: account-manager
+fromImage: base
+docker:
+  EXPOSE: ["8083", "9093"]
+  USER: ossbs
+  WORKDIR: /opt/ossbs
+  ENTRYPOINT: ["/opt/ossbs/bin/account-manager-entrypoint.sh"]
+  CMD: ["/opt/ossbs/bin/account-manager"]
+  ENV:
+    SERVICE_NAME: account-manager
+    LOG_LEVEL: INFO
+    METRICS_ENABLED: "true"
+    TRACING_ENABLED: "true"
+  HEALTHCHECK:
+    test: ["CMD", "curl", "-f", "http://localhost:8083/health"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 5s
+import:
+  - image: builder
+    add: /build/build/src/account-manager/account-manager
+    to: /opt/ossbs/bin/
+    after: install
+git:
+  - add: /config/templates/account-manager.yml
+    to: /opt/ossbs/config/
+  - add: /scripts/docker/account-manager-entrypoint.sh
+    to: /opt/ossbs/bin/
+shell:
+  install:
+    - chmod +x /opt/ossbs/bin/account-manager-entrypoint.sh
+
+---
+# RADIUS Handler
+image: radius-handler
+fromImage: base
+docker:
+  EXPOSE: ["1812/udp", "1813/udp", "9094"]
+  USER: ossbs
+  WORKDIR: /opt/ossbs
+  ENTRYPOINT: ["/opt/ossbs/bin/radius-handler-entrypoint.sh"]
+  CMD: ["/opt/ossbs/bin/radius-handler"]
+  ENV:
+    SERVICE_NAME: radius-handler
+    LOG_LEVEL: INFO
+    METRICS_ENABLED: "true"
+    TRACING_ENABLED: "true"
+  HEALTHCHECK:
+    test: ["CMD", "curl", "-f", "http://localhost:9094/health"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 5s
+import:
+  - image: builder
+    add: /build/build/src/radius-handler/radius-handler
+    to: /opt/ossbs/bin/
+    after: install
+git:
+  - add: /config/templates/radius-handler.yml
+    to: /opt/ossbs/config/
+  - add: /scripts/docker/radius-handler-entrypoint.sh
+    to: /opt/ossbs/bin/
+shell:
+  install:
+    - chmod +x /opt/ossbs/bin/radius-handler-entrypoint.sh
+
+---
+# Diameter Handler
+image: diameter-handler
+fromImage: base
+docker:
+  EXPOSE: ["3868", "9095"]
+  USER: ossbs
+  WORKDIR: /opt/ossbs
+  ENTRYPOINT: ["/opt/ossbs/bin/diameter-handler-entrypoint.sh"]
+  CMD: ["/opt/ossbs/bin/diameter-handler"]
+  ENV:
+    SERVICE_NAME: diameter-handler
+    LOG_LEVEL: INFO
+    METRICS_ENABLED: "true"
+    TRACING_ENABLED: "true"
+  HEALTHCHECK:
+    test: ["CMD", "curl", "-f", "http://localhost:9095/health"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 5s
+import:
+  - image: builder
+    add: /build/build/src/diameter-handler/diameter-handler
+    to: /opt/ossbs/bin/
+    after: install
+git:
+  - add: /config/templates/diameter-handler.yml
+    to: /opt/ossbs/config/
+  - add: /scripts/docker/diameter-handler-entrypoint.sh
+    to: /opt/ossbs/bin/
+shell:
+  install:
+    - chmod +x /opt/ossbs/bin/diameter-handler-entrypoint.sh
+
+---
+# Audit Service
+image: audit-service
+fromImage: base
+docker:
+  EXPOSE: ["8084", "9096"]
+  USER: ossbs
+  WORKDIR: /opt/ossbs
+  ENTRYPOINT: ["/opt/ossbs/bin/audit-service-entrypoint.sh"]
+  CMD: ["/opt/ossbs/bin/audit-service"]
+  ENV:
+    SERVICE_NAME: audit-service
+    LOG_LEVEL: INFO
+    METRICS_ENABLED: "true"
+    TRACING_ENABLED: "true"
+  HEALTHCHECK:
+    test: ["CMD", "curl", "-f", "http://localhost:8084/health"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 5s
+import:
+  - image: builder
+    add: /build/build/src/audit-service/audit-service
+    to: /opt/ossbs/bin/
+    after: install
+git:
+  - add: /config/templates/audit-service.yml
+    to: /opt/ossbs/config/
+  - add: /scripts/docker/audit-service-entrypoint.sh
+    to: /opt/ossbs/bin/
+shell:
+  install:
+    - chmod +x /opt/ossbs/bin/audit-service-entrypoint.sh
